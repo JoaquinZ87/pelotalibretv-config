@@ -1,6 +1,6 @@
 {
-  "versionCode": 10,
-  "versionName": "0.10",
-  "apkUrl": "https://github.com/JoaquinZ87/pelotalibretv-config/releases/download/v10/pelotalibre.apk",
-  "notes": "Agrega Fútbol Vivo TV (futbolvivo.tv), agenda Latin y horarios de Argentina. Selector de fuentes desplazable con el control remoto. ESPN7 probado en TV. Instalar esta versión una vez para habilitar el motor de recetas nuevo; luego las fuentes se actualizan online."
+  "versionCode": 13,
+  "versionName": "0.13",
+  "apkUrl": "https://github.com/JoaquinZ87/pelotalibretv-config/releases/download/v13/pelotalibre.apk",
+  "notes": "Modo «Más estable»: más reserva de video y reintento automático si se corta. Selector de señales con scroll para elegirlas todas con el control. La agenda no se recarga mientras mirás. Habilita Canales Argentina."
 }
