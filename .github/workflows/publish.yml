@@ -1,0 +1,69 @@
+# Firma y publica el catálogo cuando cambia algo en catalog/ (lo edita la rutina de IA o un humano).
+# La clave privada vive SOLO como secreto CONFIG_SIGNING_KEY; nunca se escribe en el repo.
+name: Firmar y publicar catálogo
+
+on:
+  push:
+    branches: [main]
+    paths: ['catalog/**']
+  workflow_dispatch:
+
+concurrency:
+  group: publish-catalog
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+
+      - name: Validar los tres canales
+        run: |
+          for v in v1 v2 v3; do node tools/config-tool.mjs validate --catalog catalog/$v/catalog.json; done
+
+      - name: Firmar canales que cambiaron
+        env:
+          CONFIG_SIGNING_KEY: ${{ secrets.CONFIG_SIGNING_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$CONFIG_SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
+          node tools/catalog.mjs publish --key "$RUNNER_TEMP/key.pem"
+          rm -f "$RUNNER_TEMP/key.pem"
+
+      - name: Commit de bundles y manifiestos
+        id: commit
+        run: |
+          if [ "$(cat .publish-result.json)" = "[]" ]; then echo "published=" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git config user.name "pelotalibretv-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bundles catalog manifest.json manifest-v2.json manifest-v3.json
+          summary=$(node -e 'console.log(require("./.publish-result.json").map(p=>p.channel+"="+p.revision).join(" "))')
+          git commit -m "Firmar catálogo: $summary"
+          git push
+          echo "published=$summary" >> "$GITHUB_OUTPUT"
+
+      - name: Avisar por Telegram
+        if: always() && (steps.commit.outputs.published != '' || failure())
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PUBLISHED: ${{ steps.commit.outputs.published }}
+          OUTCOME: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -z "$TG_TOKEN" ] && exit 0
+          if [ "$OUTCOME" = "success" ]; then
+            text="PelotaLibre TV - catálogo firmado y publicado: $PUBLISHED. En la app: 'Actualizar fuentes'."
+          else
+            text="PelotaLibre TV - FALLÓ la firma/publicación del catálogo. Ver $RUN_URL"
+          fi
+          curl -s -X POST "https://api.telegram.org/bot$TG_TOKEN/sendMessage" \
+            --data-urlencode "chat_id=$TG_CHAT" --data-urlencode "text=$text" > /dev/null

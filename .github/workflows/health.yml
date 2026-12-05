@@ -1,0 +1,50 @@
+# Chequeo barato (sin IA) cada 4 horas. Si una fuente se rompe abre un issue con la etiqueta
+# "fuente-caida", y ese issue dispara la rutina de IA de mantenimiento (trigger de GitHub en claude.ai).
+# Cuando todo vuelve a andar, cierra el issue solo.
+name: Chequeo de fuentes
+
+on:
+  schedule:
+    - cron: '17 */4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Chequear agendas
+        run: node tools/catalog.mjs check --json health.json --md health.md
+
+      - name: Abrir / actualizar / cerrar issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          broken=$(node -e 'console.log(require("./health.json").results.filter(r=>r.status==="broken").map(r=>r.id).join(", "))')
+          open=$(gh issue list --label fuente-caida --state open --json number --jq '.[0].number // empty')
+          old_title=$(gh issue list --label fuente-caida --state open --json title --jq '.[0].title // empty')
+          # ¿Hay alguna fuente rota que el issue abierto todavía no menciona? -> issue nuevo (dispara la IA otra vez).
+          new_break=$(OLD="$old_title" BROKEN="$broken" node -e 'const o=process.env.OLD;console.log(process.env.BROKEN.split(", ").filter(Boolean).some(id=>!o.split(/[ ,:]+/).includes(id))?"yes":"")')
+          gh label create fuente-caida --color B60205 --description "Fuente rota detectada por el chequeo automático" 2>/dev/null || true
+          if [ -n "$broken" ]; then
+            body="$(printf 'Fuentes rotas: **%s**\n\n%s\n\n_Este issue dispara la rutina de mantenimiento con IA. Se cierra solo cuando el chequeo vuelve a dar bien._' "$broken" "$(cat health.md)")"
+            if [ -n "$open" ] && [ -n "$new_break" ]; then
+              gh issue close "$open" --comment "Reemplazado por un issue nuevo: se rompió otra fuente."
+              open=""
+            fi
+            if [ -z "$open" ]; then
+              gh issue create --title "Fuente caída: $broken" --label fuente-caida --body "$body"
+            else
+              gh issue edit "$open" --title "Fuente caída: $broken" --body "$body"
+            fi
+          elif [ -n "$open" ]; then
+            gh issue close "$open" --comment "$(printf 'Todas las fuentes vuelven a responder.\n\n%s' "$(cat health.md)")"
+          fi

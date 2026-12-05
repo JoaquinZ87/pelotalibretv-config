@@ -1,0 +1,10 @@
+{
+  "name": "pelotalibretv-config",
+  "private": true,
+  "type": "module",
+  "description": "Catálogo de fuentes de PelotaLibre TV: edición, chequeo de salud y firma automática.",
+  "dependencies": {
+    "cheerio": "^1.0.0",
+    "undici": "^7.30.5"
+  }
+}
