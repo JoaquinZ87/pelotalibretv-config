@@ -35,7 +35,7 @@
   ],
   "schemaVersion": 2,
   "minEngineVersion": 1,
-  "revision": 2026120501,
+  "revision": 2026120504,
   "sourceFiles": [
     "sources/futbolvivo.json",
     "sources/pelotalibre.json",
@@ -46,7 +46,8 @@
     "sources/alangulo1.json",
     "sources/alangulo2.json",
     "sources/rustico.json",
-    "sources/rojadirecta.json"
+    "sources/rojadirecta.json",
+    "sources/pelotalibrestv.json"
   ],
   "recipeFiles": []
 }

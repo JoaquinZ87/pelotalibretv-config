@@ -10,6 +10,9 @@
 //   node tools/catalog.mjs set <id> <campo> <json>   cambia un campo (todos los canales), ej: set rustico agendaPath '"/agenda2.php"'
 //   node tools/catalog.mjs check [id...] [--json archivo] [--md archivo]
 //                                                    chequeo de salud (baja cada agenda y la reconoce con su receta)
+//   node tools/catalog.mjs discover <dominio>...      ¿sirve un sitio encontrado en Google? (espejo / agenda nueva / nada)
+//   node tools/catalog.mjs add <id> --from <plantilla> --mirror https://x [--agenda ruta|url] [--name ..] [--offset n]
+//                                                    agrega una fuente nueva copiando la receta de otra
 //   node tools/catalog.mjs sync                      regenera catalog/ desde los manifiestos publicados
 //   node tools/catalog.mjs publish --key clave.pem   firma y publica los canales que cambiaron (lo usa la Action)
 
@@ -228,6 +231,238 @@ async function check(args) {
     if (option('--md')) await writeFile(option('--md'), markdown + '\n');
 }
 
+// ---------- descubrimiento de sitios nuevos ----------
+// Dado un dominio encontrado en Google, prueba rutas típicas de agenda + links de la home contra
+// TODAS las recetas conocidas del catálogo. Dice si es: ya conocido, espejo de una fuente existente
+// (misma agenda), una agenda nueva que una receta existente ya sabe leer, o nada utilizable.
+
+const COMMON_PATHS = ['/agenda.php', '/agenda.json', '/api/agenda', '/agenda/', '/es/agenda/', '/agenda2/',
+    '/agenda2.php', '/live5/', '/agenda-data.php', '/agenda.html', '/wp-admin/admin-ajax.php?action=futbol_agenda_data'];
+
+function applyTransforms(value, transforms = [], baseUrl) {
+    for (const step of transforms) {
+        if (value === undefined || value === null) value = '';
+        value = String(value);
+        switch (step.op) {
+            case 'trim': value = value.trim(); break;
+            case 'query': try { value = new URL(value, baseUrl).searchParams.get(step.value) ?? ''; } catch { value = ''; } break;
+            case 'base64': try { value = Buffer.from(value.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'); } catch { value = ''; } break;
+            case 'urlDecode': try { value = decodeURIComponent(value); } catch { } break;
+            case 'absolute': try { value = new URL(value, baseUrl).toString(); } catch { } break;
+            case 'before': if (value.includes(step.value)) value = value.slice(0, value.indexOf(step.value)); break;
+            case 'after': if (value.includes(step.value)) value = value.slice(value.indexOf(step.value) + step.value.length); break;
+            case 'replace': value = value.split(step.value).join(step.with ?? step.replacement ?? ''); break;
+            case 'default': if (!value) value = step.value; break;
+        }
+    }
+    return typeof value === 'string' ? value.trim() : value;
+}
+
+function readField(spec, node, $, format, baseUrl) {
+    if (!spec) return '';
+    let raw;
+    if (format === 'json') {
+        raw = spec.select ? jsonPath(node, spec.select)[0] : node;
+        if (raw !== null && typeof raw === 'object') raw = '';
+    } else {
+        const el = spec.select ? $(node).find(spec.select).first() : $(node);
+        const read = spec.read || 'text';
+        raw = read === 'attr' ? el.attr(spec.attribute) : read === 'ownText'
+            ? el.contents().filter((_, n) => n.type === 'text').text() : read === 'data' ? el.attr(`data-${spec.attribute}`) : el.text();
+    }
+    return applyTransforms(raw ?? '', spec.transforms, baseUrl);
+}
+
+function parseWithRecipe(recipe, body, pageUrl, cheerio) {
+    if (!recipe || typeof recipe !== 'object' || recipe.documentDecoder || recipe.request?.follow?.length) return null;
+    try {
+        let items, $, doc;
+        if (recipe.format === 'json') {
+            doc = JSON.parse(body);
+            if (!jsonPath(doc, recipe.recognize).length) return null;
+            items = jsonPath(doc, recipe.items);
+        } else {
+            $ = cheerio.load(body);
+            if (!$(recipe.recognize).length) return null;
+            items = $(recipe.items).toArray();
+        }
+        const events = items.slice(0, 300).map(item => {
+            const servers = recipe.servers ? (recipe.format === 'json' ? jsonPath(item, recipe.servers.items) : $(item).find(recipe.servers.items).toArray()) : [];
+            const urls = servers.map(s => readField(recipe.servers.fields.url, s, $, recipe.format, pageUrl)).filter(u => /^https?:\/\//.test(u));
+            return { title: readField(recipe.fields.title, item, $, recipe.format, pageUrl), time: readField(recipe.fields.time, item, $, recipe.format, pageUrl), urls };
+        }).filter(e => e.title);
+        return events;
+    } catch { return null; }
+}
+
+const words = title => new Set(title.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(w => w.length > 2 && !['vs', 'contra', 'liga', 'copa', 'the'].includes(w)));
+const similar = (a, b) => { const A = words(a), B = words(b); const inter = [...A].filter(w => B.has(w)).length; return inter / Math.max(1, Math.min(A.size, B.size)); };
+const minutes = t => { const m = String(t).match(/(\d{1,2}):(\d{2})\s*(am|pm)?/i); if (!m) return null; let h = +m[1] % 12; if (!m[3]) h = +m[1]; if (/pm/i.test(m[3] || '')) h += 12; return h * 60 + +m[2]; };
+const hostsOf = events => [...new Set(events.flatMap(e => e.urls).map(u => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return null; } }).filter(Boolean))];
+
+async function templates() {
+    // Una receta por "forma" distinta; preferir la definición del canal más nuevo. Incluye fuentes desactivadas.
+    const seen = new Map();
+    for (const channel of (await loadAll()).reverse()) {
+        const disabled = new Set(channel.catalog.disabledSourceIds || []);
+        for (const { data } of channel.sources) {
+            const key = JSON.stringify(data.agendaRecipe);
+            if (!seen.has(key)) seen.set(key, { source: data, active: !disabled.has(data.id) });
+        }
+    }
+    return [...seen.values()];
+}
+
+async function liveAgendas(cheerio) {
+    // Agendas actuales de las fuentes activas, para detectar espejos y deducir el huso.
+    const out = [];
+    for (const { source, active } of await templates()) {
+        if (!active) continue;
+        const path = source.agendaRecipe?.request?.path || source.agendaPath || '/';
+        for (const mirror of source.mirrors) {
+            try {
+                const url = new URL(path, mirror + '/').toString();
+                const page = await fetchPage(url);
+                const events = page.status < 400 && parseWithRecipe(source.agendaRecipe, page.body, page.finalUrl, cheerio);
+                if (events?.length) { out.push({ source, url: page.finalUrl, events }); break; }
+            } catch { }
+        }
+    }
+    return out;
+}
+
+async function discover(args) {
+    const cheerio = await import('cheerio');
+    const option = name => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+    const inputs = args.filter((a, i) => !a.startsWith('--') && !args[i - 1]?.startsWith('--'));
+    if (!inputs.length) die('Usar discover <dominio|url> [...] [--json archivo]');
+    const all = await loadAll();
+    const knownHosts = new Map();
+    for (const channel of all) for (const { data } of channel.sources) for (const m of data.mirrors) knownHosts.set(new URL(m).hostname.replace(/^www\./, ''), data.id);
+    const recipes = await templates();
+    console.error('Bajando agendas actuales de las fuentes activas (para comparar)...');
+    const live = await liveAgendas(cheerio);
+    const report = [];
+    for (const input of inputs) {
+        const origin = new URL(/^https?:\/\//.test(input) ? input : `https://${input}`).origin;
+        const entry = { input, origin };
+        report.push(entry);
+        let home;
+        try { home = await fetchPage(origin + '/'); } catch (error) { entry.verdict = 'no-responde'; entry.detail = String(error.cause?.code || error.message); continue; }
+        const finalOrigin = new URL(home.finalUrl).origin;
+        entry.finalOrigin = finalOrigin;
+        const host = new URL(finalOrigin).hostname.replace(/^www\./, '');
+        if (/domain has been seized|this domain has been seized/i.test(home.body)) { entry.verdict = 'incautado'; continue; }
+        const ownId = knownHosts.get(host);
+        if (ownId && !args.includes('--include-known')) { entry.verdict = `ya-conocido:${ownId}`; continue; }
+        const candidates = new Set();
+        for (const base of new Set([origin, finalOrigin])) {
+            for (const p of COMMON_PATHS) candidates.add(base + p);
+            for (const { source } of recipes) if (source.agendaPath) candidates.add(new URL(source.agendaPath, base + '/').toString());
+        }
+        // Links y endpoints que aparecen en la home (iframes, fetch, window.SITIO.agendaUrl, etc.).
+        for (const m of home.body.matchAll(/["'(]((?:https?:)?\/\/[^"'()\s<>]+|\/[^"'()\s<>]*)["')]/g)) {
+            const raw = m[1];
+            if (!/agenda|\.json|\/api\/|eventos|programacion/i.test(raw) || /\.(css|js|png|webp|jpg|svg|ico)(\?|$)/i.test(raw)) continue;
+            try { candidates.add(new URL(raw, finalOrigin + '/').toString()); } catch { }
+        }
+        const matches = [];
+        for (const url of [...candidates].slice(0, 40)) {
+            let page;
+            try { page = await fetchPage(url); } catch { continue; }
+            if (page.status >= 400 || page.body.length < 50) continue;
+            for (const { source } of recipes) {
+                const events = parseWithRecipe(source.agendaRecipe, page.body, page.finalUrl, cheerio);
+                if (!events?.length) continue;
+                matches.push({ url: page.finalUrl, template: source.id, events: events.length,
+                    withSignals: events.filter(e => e.urls.length).length, sample: events.slice(0, 3).map(e => `${e.time} ${e.title}`),
+                    embedHosts: hostsOf(events).slice(0, 8), _events: events });
+            }
+        }
+        if (!matches.length) {
+            entry.verdict = 'sin-agenda-reconocible';
+            entry.hint = /\?r=|eventos\.html|\.m3u8|iframe/i.test(home.body) ? 'la home tiene señales/iframes: puede ser una plantilla nueva (receta nueva, revisar a mano)' : 'parece una guía/blog o un clon sin agenda';
+            continue;
+        }
+        matches.sort((a, b) => b.withSignals - a.withSignals || b.events - a.events);
+        const best = matches[0];
+        const unique = [...new Map(matches.map(m => [`${m.url}|${m.template}`, m])).values()].slice(0, 5);
+        entry.matches = unique.map(({ _events, ...m }) => m);
+        // ¿Es la MISMA agenda que una fuente existente? (títulos casi iguales)
+        let mirrorOf = null, bestOverlap = 0;
+        const others = live.filter(l => l.source.id !== ownId);
+        for (const l of others) {
+            const titlesL = l.events.map(e => e.title);
+            const hits = best._events.filter(e => titlesL.some(t => similar(t, e.title) >= 0.8)).length;
+            const overlap = hits / Math.max(best._events.length, l.events.length);
+            if (overlap > bestOverlap) { bestOverlap = overlap; mirrorOf = l; }
+            if (l.url === best.url) { mirrorOf = l; bestOverlap = 1; break; }
+        }
+        entry.overlapWithExisting = mirrorOf ? { source: mirrorOf.source.id, overlap: Math.round(bestOverlap * 100) / 100 } : null;
+        // Huso: diferencia de horas crudas contra fuentes activas en los partidos que coinciden.
+        const votes = new Map();
+        for (const l of others) for (const e of best._events) {
+            const twin = l.events.find(x => similar(x.title, e.title) >= 0.8);
+            const a = minutes(e.time), b = twin && minutes(twin.time);
+            if (a === null || b === null || b === undefined) continue;
+            let diff = a - b; if (diff > 720) diff -= 1440; if (diff < -720) diff += 1440;
+            const offset = (l.source.sourceUtcOffsetMinutes ?? 0) + diff;
+            if (offset % 30 === 0 && Math.abs(offset) <= 840) votes.set(offset, (votes.get(offset) || 0) + 1);
+        }
+        const ranked = [...votes.entries()].sort((a, b) => b[1] - a[1]);
+        entry.suggestedOffset = ranked.length ? { minutes: ranked[0][0], votes: ranked[0][1], total: [...votes.values()].reduce((s, v) => s + v, 0) } : null;
+        const knownEmbeds = new Set(live.flatMap(l => hostsOf(l.events)));
+        entry.embedHostsKnown = best.embedHosts.filter(h => knownEmbeds.has(h)).length + '/' + best.embedHosts.length;
+        entry.verdict = bestOverlap >= 0.7 ? `espejo-de:${mirrorOf.source.id}` : best.withSignals ? `agenda-nueva:receta-${best.template}` : 'agenda-sin-señales';
+    }
+    for (const e of report) {
+        console.log(`\n### ${e.input} → ${e.verdict}${e.finalOrigin && e.finalOrigin !== e.origin ? ` (redirige a ${e.finalOrigin})` : ''}`);
+        if (e.detail) console.log(`   ${e.detail}`);
+        if (e.hint) console.log(`   ${e.hint}`);
+        for (const m of e.matches || []) console.log(`   - ${m.url} · receta de ${m.template} · ${m.events} eventos (${m.withSignals} con señal) · embeds ${m.embedHosts.join(', ')}\n     ej: ${m.sample.join(' | ')}`);
+        if (e.overlapWithExisting) console.log(`   coincidencia con fuentes actuales: ${e.overlapWithExisting.source} ${Math.round(e.overlapWithExisting.overlap * 100)}%`);
+        if (e.suggestedOffset) console.log(`   huso sugerido: sourceUtcOffsetMinutes=${e.suggestedOffset.minutes} (${e.suggestedOffset.votes}/${e.suggestedOffset.total} partidos)`);
+        if (e.embedHostsKnown) console.log(`   hosts de video ya conocidos: ${e.embedHostsKnown}`);
+    }
+    if (option('--json')) await writeJson(option('--json'), report);
+}
+
+async function addSource(args) {
+    const option = name => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+    const id = args[0];
+    const from = option('--from'), mirror = option('--mirror'), agenda = option('--agenda');
+    if (!id || !from || !mirror) die('Usar add <id-nuevo> --from <fuente-plantilla> --mirror https://dominio [--agenda ruta|url] [--name "..."] [--platform "..."] [--offset minutos]');
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) die('id inválido');
+    const origin = normalizeMirror(mirror);
+    let added = 0;
+    for (const channel of await loadAll()) {
+        if (channel.sources.some(s => s.data.id === id)) die(`ya existe ${id} en ${channel.name}`);
+        const template = channel.sources.find(s => s.data.id === from);
+        if (!template) continue;
+        const source = structuredClone(template.data);
+        source.id = id;
+        source.mirrors = [origin];
+        source.name = option('--name') || `${source.platform || source.name} (${new URL(origin).hostname.split('.').slice(-1)[0]})`;
+        if (option('--platform')) source.platform = option('--platform');
+        if (option('--offset') !== undefined) source.sourceUtcOffsetMinutes = Number(option('--offset'));
+        if (agenda) {
+            const url = new URL(agenda, origin + '/');
+            if (url.origin === origin) { source.agendaPath = url.pathname + url.search; if (source.agendaRecipe?.request) delete source.agendaRecipe.request.path; }
+            else { source.agendaRecipe.request = { ...(source.agendaRecipe.request || {}), path: url.toString() }; }
+        } else if (source.agendaRecipe?.request?.path && /^https?:/.test(source.agendaRecipe.request.path)) {
+            die(`la plantilla ${from} lee la agenda de ${source.agendaRecipe.request.path}: pasá --agenda con la URL de la agenda del sitio nuevo`);
+        }
+        const file = `sources/${id}.json`;
+        await writeJson(join(channel.dir, file), source);
+        channel.catalog.sourceFiles.push(file);
+        await writeJson(join(channel.dir, 'catalog.json'), channel.catalog);
+        added++;
+        console.log(`${channel.name}: agregada ${id} (${source.name}) desde ${from}`);
+    }
+    if (!added) die(`no existe la plantilla ${from}`);
+}
+
 // ---------- publicar (firma) ----------
 
 async function liveSources(payload) {
@@ -302,6 +537,8 @@ switch (command) {
         break;
     }
     case 'check': await check(args); break;
+    case 'discover': await discover(args); break;
+    case 'add': await addSource(args); break;
     case 'publish': await publish(args); break;
     default:
         console.log(readFileSyncHeader());
