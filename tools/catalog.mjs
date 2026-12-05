@@ -157,7 +157,9 @@ async function fetchPage(url) {
 }
 
 async function checkMirror(source, mirror, cheerio) {
-    const url = mirror.replace(/\/$/, '') + (source.agendaPath || '/');
+    // Igual que RecipeEngine: request.path (si existe) pisa agendaPath y, si es absoluta, también el mirror.
+    const path = (typeof source.agendaRecipe === 'object' && source.agendaRecipe?.request?.path) || source.agendaPath || '/';
+    const url = new URL(path, mirror.replace(/\/$/, '') + '/').toString();
     let page;
     try { page = await fetchPage(url); } catch (error) {
         return { mirror, url, state: 'down', detail: String(error.cause?.code || error.cause?.message || error.message) };
@@ -216,8 +218,8 @@ async function check(args) {
     for (const r of results) {
         lines.push(`${icon[r.status]} **${r.id}** (${r.name}) — ${r.status} · canales ${r.channels.join(',')}`);
         for (const m of r.mirrors) {
-            lines.push(`   - ${m.mirror}${r.agendaPath || ''} → ${m.state}${m.http ? ` HTTP ${m.http}` : ''}` +
-                `${m.events !== undefined ? ` · ${m.events} eventos` : ''}${m.finalUrl && !m.finalUrl.startsWith(m.mirror) ? ` · redirige a ${m.finalUrl}` : ''}${m.detail ? ` · ${m.detail}` : ''}`);
+            lines.push(`   - ${m.url} → ${m.state}${m.http ? ` HTTP ${m.http}` : ''}` +
+                `${m.events !== undefined ? ` · ${m.events} eventos` : ''}${m.finalUrl && m.finalUrl !== m.url ? ` · redirige a ${m.finalUrl}` : ''}${m.detail ? ` · ${m.detail}` : ''}`);
         }
     }
     const markdown = lines.join('\n');
