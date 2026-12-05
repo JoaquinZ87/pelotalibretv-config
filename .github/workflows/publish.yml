@@ -33,7 +33,6 @@ jobs:
         env:
           CONFIG_SIGNING_KEY: ${{ secrets.CONFIG_SIGNING_KEY }}
         run: |
-          if [ -z "$CONFIG_SIGNING_KEY" ]; then echo "::error::Falta el secreto CONFIG_SIGNING_KEY (Settings > Secrets > Actions)"; exit 1; fi
           umask 077
           printf '%s\n' "$CONFIG_SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
           node tools/catalog.mjs publish --key "$RUNNER_TEMP/key.pem"

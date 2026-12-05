@@ -256,6 +256,9 @@ async function publish(args) {
         const remote = stable({ settings: withoutBookkeeping(live), sources: await liveSources(live) });
         if (JSON.stringify(local) === JSON.stringify(remote)) { console.log(`${channel.name}: sin cambios`); continue; }
 
+        if (!existsSync(resolve(key)) || !(await readFile(resolve(key), 'utf8')).includes('PRIVATE KEY')) {
+            die('Hay cambios para firmar pero falta la clave: configurar el secreto CONFIG_SIGNING_KEY (Settings > Secrets and variables > Actions).');
+        }
         const revision = await nextRevision(published.map(p => p.revision));
         const tmp = join(root, '.tmp', channel.name);
         await rm(tmp, { recursive: true, force: true });
