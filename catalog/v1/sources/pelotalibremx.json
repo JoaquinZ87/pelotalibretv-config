@@ -3,7 +3,6 @@
   "name": "Pelota Libre (mx)",
   "platform": "Pelota Libre",
   "mirrors": [
-    "https://agenda18.com",
     "https://pelotalibre.mx"
   ],
   "homePath": "/",
