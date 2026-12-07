@@ -1,0 +1,55 @@
+{
+  "disabledSourceIds": [
+    "pelotalibreuno",
+    "pelotalibremas",
+    "futbollibrehdlol",
+    "alangulo1",
+    "rojadirecta"
+  ],
+  "playerBlockedHosts": [
+    "cubbiesexcheat.com",
+    "selahsguttate.com",
+    "llvpn.one",
+    "llvpn.com",
+    "sculshbises.com",
+    "greatdexchange.com",
+    "visariomedia.com",
+    "czvtmhty.com",
+    "hdesvtpufcd.com"
+  ],
+  "playerBlockedUrls": [
+    "https://capo8play.com/js/adcashcap8.js"
+  ],
+  "playerAdText": [
+    "my mobile secure vpn",
+    "source b2b product from china",
+    "buy from alibaba, sell to amazon"
+  ],
+  "playerDocumentRules": [
+    {
+      "parentHost": "playvi.org",
+      "playerHost": "capo8play.com",
+      "playerPath": "/capo.php",
+      "referer": "https://playvi.org/"
+    }
+  ],
+  "schemaVersion": 2,
+  "minEngineVersion": 4,
+  "revision": 2026120506,
+  "sourceFiles": [
+    "sources/futbolvivotv.json",
+    "sources/futbolvivo.json",
+    "sources/pelotalibre.json",
+    "sources/pelotalibremas.json",
+    "sources/pelotaalibrela.json",
+    "sources/pelotalibremx.json",
+    "sources/futbollibrehdlol.json",
+    "sources/alangulo1.json",
+    "sources/alangulo2.json",
+    "sources/rustico.json",
+    "sources/rojadirecta.json",
+    "sources/canalesargentina.json",
+    "sources/pelotalibrestv.json"
+  ],
+  "recipeFiles": []
+}

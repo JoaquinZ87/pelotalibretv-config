@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Herramienta de mantenimiento del catálogo firmado de PelotaLibre TV.
 //
-// El catálogo EDITABLE vive en catalog/v1, catalog/v2 y catalog/v3 (uno por motor de la app:
-// manifest.json, manifest-v2.json y manifest-v3.json). Cada fuente está "materializada"
+// El catálogo EDITABLE vive en catalog/v1 … catalog/v4 (uno por motor de la app: manifest.json,
+// manifest-v2.json, manifest-v3.json y manifest-v4.json). Cada fuente está "materializada"
 // (las recetas van adentro del archivo de la fuente). Se edita eso y GitHub Actions firma y publica.
+// Motor 4 (app 0.14+): recetas con "render" = la agenda se lee con un navegador (solo en catalog/v4).
 //
 //   node tools/catalog.mjs show <id>                 muestra la fuente en cada canal
 //   node tools/catalog.mjs mirrors <id> <url>...     pone esas URLs PRIMERO en mirrors (todos los canales)
@@ -11,8 +12,13 @@
 //   node tools/catalog.mjs check [id...] [--json archivo] [--md archivo]
 //                                                    chequeo de salud (baja cada agenda y la reconoce con su receta)
 //   node tools/catalog.mjs discover <dominio>...      ¿sirve un sitio encontrado en Google? (espejo / agenda nueva / nada)
-//   node tools/catalog.mjs add <id> --from <plantilla> --mirror https://x [--agenda ruta|url] [--name ..] [--offset n]
-//                                                    agrega una fuente nueva copiando la receta de otra
+//   node tools/catalog.mjs try <receta.json> <url>     prueba una receta (nueva o existente) contra una URL
+//   node tools/catalog.mjs add <id> (--from <plantilla> | --recipe receta.json) --mirror https://x
+//         [--agenda ruta|url] [--name ..] [--platform ..] [--offset n] [--render] [--direct]
+//                                                    agrega una fuente nueva (va a la solapa "Nuevas" salvo --direct)
+//   node tools/catalog.mjs probe <id> [--max 3]       ¿las señales abren un reproductor? (navegador real)
+//   node tools/catalog.mjs promote --health health.json [--days 3]
+//                                                    pasa las fuentes de "Nuevas" a su solapa si anduvieron N días
 //   node tools/catalog.mjs sync                      regenera catalog/ desde los manifiestos publicados
 //   node tools/catalog.mjs publish --key clave.pem   firma y publica los canales que cambiaron (lo usa la Action)
 
@@ -29,7 +35,10 @@ const CHANNELS = [
     { name: 'v1', manifest: 'manifest.json' },
     { name: 'v2', manifest: 'manifest-v2.json' },
     { name: 'v3', manifest: 'manifest-v3.json' },
+    { name: 'v4', manifest: 'manifest-v4.json', engine: 4 },
 ];
+const NEW_PLATFORM = 'Nuevas';
+const nuevasPath = join(root, 'nuevas.json');
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
 const writeJson = (path, value) => writeFile(path, JSON.stringify(value, null, 2) + '\n');
@@ -48,6 +57,7 @@ async function loadChannel(channel) {
 const loadAll = () => Promise.all(CHANNELS.map(loadChannel));
 
 async function liveManifest(channel) {
+    if (!existsSync(join(root, channel.manifest))) return null; // canal nuevo, todavía sin publicar
     const envelope = await readJson(join(root, channel.manifest));
     return JSON.parse(Buffer.from(envelope.payload, 'base64').toString('utf8'));
 }
@@ -65,6 +75,7 @@ function withoutBookkeeping({ revision, sourceFiles, recipeFiles, ...settings })
 async function sync() {
     for (const channel of CHANNELS) {
         const payload = await liveManifest(channel);
+        if (!payload) { console.log(`${channel.name}: sin publicar todavía (se deja catalog/${channel.name} como está)`); continue; }
         const dir = join(root, 'catalog', channel.name);
         await rm(dir, { recursive: true, force: true });
         await mkdir(join(dir, 'sources'), { recursive: true });
@@ -83,9 +94,10 @@ async function sync() {
     }
 }
 
-async function forSource(id, change) {
+async function forSource(id, change, only) {
     let touched = 0;
     for (const channel of await loadAll()) {
+        if (only && channel.name !== only) continue;
         const source = channel.sources.find(s => s.data.id === id);
         if (!source) continue;
         change(source.data, channel);
@@ -159,15 +171,35 @@ async function fetchPage(url) {
     throw new Error('demasiadas redirecciones');
 }
 
-async function checkMirror(source, mirror, cheerio) {
-    // Igual que RecipeEngine: request.path (si existe) pisa agendaPath y, si es absoluta, también el mirror.
+// Igual que RecipeEngine.requestUrl: request.path (si existe) pisa agendaPath y, si es absoluta, también el mirror.
+function agendaUrl(source, mirror) {
     const path = (typeof source.agendaRecipe === 'object' && source.agendaRecipe?.request?.path) || source.agendaPath || '/';
-    const url = new URL(path, mirror.replace(/\/$/, '') + '/').toString();
+    return new URL(path, mirror.replace(/\/$/, '') + '/').toString();
+}
+
+// Baja la agenda como lo hace la app: con el navegador si la receta tiene "render", si no por HTTP.
+async function loadAgenda(recipe, url) {
+    if (recipe?.render) {
+        const { renderPage } = await import('./browser.mjs');
+        const page = await renderPage(url, recipe.render);
+        if (!page.ok) {
+            const error = new Error(page.detail || 'el navegador no pudo leer la agenda');
+            error.loadedButNotReady = /ready|script|no terminó/.test(page.detail || '');
+            throw error;
+        }
+        return { status: page.status ?? 200, finalUrl: page.url, body: page.body, rendered: true, ms: page.ms };
+    }
+    return fetchPage(url);
+}
+
+async function checkMirror(source, mirror, cheerio) {
+    const url = agendaUrl(source, mirror);
     let page;
-    try { page = await fetchPage(url); } catch (error) {
+    try { page = await loadAgenda(source.agendaRecipe, url); } catch (error) {
+        if (error.loadedButNotReady) return { mirror, url, state: 'redesigned', detail: `navegador: ${error.message}` };
         return { mirror, url, state: 'down', detail: String(error.cause?.code || error.cause?.message || error.message) };
     }
-    const base = { mirror, url, finalUrl: page.finalUrl, http: page.status, bytes: page.body.length };
+    const base = { mirror, url, finalUrl: page.finalUrl, http: page.status, bytes: page.body.length, ...(page.rendered ? { rendered: `${page.ms} ms` } : {}) };
     const text = page.body.slice(0, 200000);
     if (/domain has been seized|dominio (ha sido )?incautado|this domain has been seized/i.test(text)) return { ...base, state: 'seized' };
     if (/just a moment\.\.\.|cf-chl-|checking your browser/i.test(text)) return { ...base, state: 'cloudflare' };
@@ -276,6 +308,7 @@ function readField(spec, node, $, format, baseUrl) {
 function parseWithRecipe(recipe, body, pageUrl, cheerio) {
     if (!recipe || typeof recipe !== 'object' || recipe.documentDecoder || recipe.request?.follow?.length) return null;
     try {
+        // Una receta con "render" se aplica sobre lo que devolvió el navegador (HTML armado o JSON del script).
         let items, $, doc;
         if (recipe.format === 'json') {
             doc = JSON.parse(body);
@@ -319,11 +352,9 @@ async function liveAgendas(cheerio) {
     const out = [];
     for (const { source, active } of await templates()) {
         if (!active) continue;
-        const path = source.agendaRecipe?.request?.path || source.agendaPath || '/';
         for (const mirror of source.mirrors) {
             try {
-                const url = new URL(path, mirror + '/').toString();
-                const page = await fetchPage(url);
+                const page = await loadAgenda(source.agendaRecipe, agendaUrl(source, mirror));
                 const events = page.status < 400 && parseWithRecipe(source.agendaRecipe, page.body, page.finalUrl, cheerio);
                 if (events?.length) { out.push({ source, url: page.finalUrl, events }); break; }
             } catch { }
@@ -368,16 +399,33 @@ async function discover(args) {
             try { candidates.add(new URL(raw, finalOrigin + '/').toString()); } catch { }
         }
         const matches = [];
+        const responding = [];
+        const tryRecipes = (page, render) => {
+            for (const { source, active } of recipes) {
+                // Con el navegador solo sirven las recetas HTML (las JSON con script son de un sitio puntual).
+                if (render && source.agendaRecipe?.format !== 'html') continue;
+                const events = parseWithRecipe(source.agendaRecipe, page.body, page.finalUrl, cheerio);
+                if (!events?.length) continue;
+                matches.push({ url: page.finalUrl, template: source.id, active, render, events: events.length,
+                    withSignals: events.filter(e => e.urls.length).length, sample: events.slice(0, 3).map(e => `${e.time} ${e.title}`),
+                    embedHosts: hostsOf(events).slice(0, 8), _events: events });
+            }
+        };
         for (const url of [...candidates].slice(0, 40)) {
             let page;
             try { page = await fetchPage(url); } catch { continue; }
             if (page.status >= 400 || page.body.length < 50) continue;
-            for (const { source } of recipes) {
-                const events = parseWithRecipe(source.agendaRecipe, page.body, page.finalUrl, cheerio);
-                if (!events?.length) continue;
-                matches.push({ url: page.finalUrl, template: source.id, events: events.length,
-                    withSignals: events.filter(e => e.urls.length).length, sample: events.slice(0, 3).map(e => `${e.time} ${e.title}`),
-                    embedHosts: hostsOf(events).slice(0, 8), _events: events });
+            if (/<html|<body/i.test(page.body)) responding.push(page.finalUrl);
+            tryRecipes(page, false);
+        }
+        // ¿La agenda la arma el JavaScript del sitio? Abrir la home y las páginas que respondieron
+        // en un navegador real y probar las recetas HTML sobre lo que queda armado.
+        if (!matches.length && !args.includes('--no-browser')) {
+            const { renderPage } = await import('./browser.mjs');
+            for (const url of [...new Set([home.finalUrl, ...responding])].slice(0, 5)) {
+                const page = await renderPage(url, { settleMs: 2500 });
+                if (page.ok) tryRecipes({ body: page.body, finalUrl: page.url }, true);
+                if (matches.length) break;
             }
         }
         if (!matches.length) {
@@ -385,10 +433,11 @@ async function discover(args) {
             entry.hint = /\?r=|eventos\.html|\.m3u8|iframe/i.test(home.body) ? 'la home tiene señales/iframes: puede ser una plantilla nueva (receta nueva, revisar a mano)' : 'parece una guía/blog o un clon sin agenda';
             continue;
         }
-        matches.sort((a, b) => b.withSignals - a.withSignals || b.events - a.events);
+        // Preferir plantillas de fuentes activas (las desactivadas pueden tener recetas viejas).
+        matches.sort((a, b) => b.withSignals - a.withSignals || b.events - a.events || b.active - a.active);
         const best = matches[0];
         const unique = [...new Map(matches.map(m => [`${m.url}|${m.template}`, m])).values()].slice(0, 5);
-        entry.matches = unique.map(({ _events, ...m }) => m);
+        entry.matches = unique.map(({ _events, active, ...m }) => m);
         // ¿Es la MISMA agenda que una fuente existente? (títulos casi iguales)
         let mirrorOf = null, bestOverlap = 0;
         const others = live.filter(l => l.source.id !== ownId);
@@ -414,38 +463,81 @@ async function discover(args) {
         entry.suggestedOffset = ranked.length ? { minutes: ranked[0][0], votes: ranked[0][1], total: [...votes.values()].reduce((s, v) => s + v, 0) } : null;
         const knownEmbeds = new Set(live.flatMap(l => hostsOf(l.events)));
         entry.embedHostsKnown = best.embedHosts.filter(h => knownEmbeds.has(h)).length + '/' + best.embedHosts.length;
-        entry.verdict = bestOverlap >= 0.7 ? `espejo-de:${mirrorOf.source.id}` : best.withSignals ? `agenda-nueva:receta-${best.template}` : 'agenda-sin-señales';
+        entry.verdict = bestOverlap >= 0.7 ? `espejo-de:${mirrorOf.source.id}` : best.withSignals ? `agenda-nueva:receta-${best.template}${best.render ? '+render' : ''}` : 'agenda-sin-señales';
+        if (best.render) {
+            // ¿El sitio convierte la hora a la zona del navegador? Abrirlo de nuevo con hora de Tokio y comparar.
+            const { renderPage } = await import('./browser.mjs');
+            const tokyo = await renderPage(best.url, { settleMs: 2500 }, { timezoneId: 'Asia/Tokyo' });
+            const template = recipes.find(r => r.source.id === best.template).source;
+            const again = tokyo.ok ? parseWithRecipe(template.agendaRecipe, tokyo.body, tokyo.url, cheerio) || [] : [];
+            entry.deviceTime = again.length > 0 && again.slice(0, 5).some((e, i) => e.time && best._events[i] && e.time !== best._events[i].time);
+            if (entry.deviceTime) entry.suggestedOffset = { minutes: 'device', votes: 1, total: 1 };
+            entry.addHint = `node tools/catalog.mjs add <id> --from ${best.template} --render --mirror ${finalOrigin} --agenda ${best.url} --offset ${entry.deviceTime ? 'device' : (entry.suggestedOffset?.minutes ?? '<huso>')}`;
+        }
     }
     for (const e of report) {
         console.log(`\n### ${e.input} → ${e.verdict}${e.finalOrigin && e.finalOrigin !== e.origin ? ` (redirige a ${e.finalOrigin})` : ''}`);
         if (e.detail) console.log(`   ${e.detail}`);
         if (e.hint) console.log(`   ${e.hint}`);
-        for (const m of e.matches || []) console.log(`   - ${m.url} · receta de ${m.template} · ${m.events} eventos (${m.withSignals} con señal) · embeds ${m.embedHosts.join(', ')}\n     ej: ${m.sample.join(' | ')}`);
+        for (const m of e.matches || []) console.log(`   - ${m.url} · receta de ${m.template}${m.render ? ' (CON NAVEGADOR: agregar con --render)' : ''} · ${m.events} eventos (${m.withSignals} con señal) · embeds ${m.embedHosts.join(', ')}\n     ej: ${m.sample.join(' | ')}`);
+        if (e.addHint) console.log(`   para agregarla: ${e.addHint}`);
         if (e.overlapWithExisting) console.log(`   coincidencia con fuentes actuales: ${e.overlapWithExisting.source} ${Math.round(e.overlapWithExisting.overlap * 100)}%`);
-        if (e.suggestedOffset) console.log(`   huso sugerido: sourceUtcOffsetMinutes=${e.suggestedOffset.minutes} (${e.suggestedOffset.votes}/${e.suggestedOffset.total} partidos)`);
+        if (e.deviceTime) console.log('   huso: el sitio muestra la hora del aparato (cambia con la zona del navegador) → --offset device');
+        else if (e.suggestedOffset) console.log(`   huso sugerido: sourceUtcOffsetMinutes=${e.suggestedOffset.minutes} (${e.suggestedOffset.votes}/${e.suggestedOffset.total} partidos)`);
         if (e.embedHostsKnown) console.log(`   hosts de video ya conocidos: ${e.embedHostsKnown}`);
     }
     if (option('--json')) await writeJson(option('--json'), report);
 }
 
+// ---------- fuentes nuevas ----------
+
+const optionOf = args => name => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+const nowIso = () => new Date().toISOString();
+async function loadNuevas() { return existsSync(nuevasPath) ? readJson(nuevasPath) : {}; }
+
+// Resolver genérico para señales que hay que abrir para sacar el reproductor (copiado de las fuentes actuales).
+const DEFAULT_RESOLVER = { format: 'html', url: { select: 'iframe#plyr, iframe#streamIframe, iframe#embedIframe, .player iframe, #player iframe, #playerContainer iframe, iframe[allowfullscreen], iframe', read: 'attr', attribute: 'src' } };
+
 async function addSource(args) {
-    const option = name => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+    const option = optionOf(args);
     const id = args[0];
-    const from = option('--from'), mirror = option('--mirror'), agenda = option('--agenda');
-    if (!id || !from || !mirror) die('Usar add <id-nuevo> --from <fuente-plantilla> --mirror https://dominio [--agenda ruta|url] [--name "..."] [--platform "..."] [--offset minutos]');
+    const from = option('--from'), recipeFile = option('--recipe'), mirror = option('--mirror'), agenda = option('--agenda');
+    if (!id || (!from && !recipeFile) || !mirror) die('Usar add <id-nuevo> (--from <fuente-plantilla> | --recipe receta.json) --mirror https://dominio [--agenda ruta|url] [--name "..."] [--platform "..."] [--offset minutos] [--render] [--direct]');
     if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) die('id inválido');
     const origin = normalizeMirror(mirror);
-    let added = 0;
-    for (const channel of await loadAll()) {
-        if (channel.sources.some(s => s.data.id === id)) die(`ya existe ${id} en ${channel.name}`);
-        const template = channel.sources.find(s => s.data.id === from);
-        if (!template) continue;
-        const source = structuredClone(template.data);
-        source.id = id;
-        source.mirrors = [origin];
-        source.name = option('--name') || `${source.platform || source.name} (${new URL(origin).hostname.split('.').slice(-1)[0]})`;
-        if (option('--platform')) source.platform = option('--platform');
-        if (option('--offset') !== undefined) source.sourceUtcOffsetMinutes = Number(option('--offset'));
+    const ownRecipe = recipeFile ? await readJson(resolve(recipeFile)) : null;
+    const all = await loadAll();
+    if (all.some(channel => channel.sources.some(s => s.data.id === id))) die(`ya existe ${id}`);
+    let added = 0, target = option('--platform');
+    // Si la versión más nueva de la receta usa el navegador, la fuente nueva va solo a los canales que lo tienen.
+    const newest = ownRecipe || [...all].reverse().map(c => c.sources.find(s => s.data.id === from)?.data.agendaRecipe).find(Boolean);
+    const needsBrowser = args.includes('--render') || !!newest?.render;
+    for (const channel of all) {
+        if (needsBrowser && (channel.engine || 0) < 4) continue; // el navegador existe desde el motor 4 (app 0.14)
+        let source;
+        if (ownRecipe) {
+            source = { id, name: '', platform: '', mirrors: [origin], homePath: '/', agendaPath: '/', sourceUtcOffsetMinutes: 0,
+                targetUtcOffsetMinutes: -180, channelsEnabled: false, strategy: 'recipe', agendaRecipe: structuredClone(ownRecipe),
+                resolverRecipe: structuredClone(DEFAULT_RESOLVER) };
+        } else {
+            const template = channel.sources.find(s => s.data.id === from);
+            if (!template) continue;
+            source = structuredClone(template.data);
+            source.id = id;
+            source.mirrors = [origin];
+            delete source.sourceTimeZone; // el huso es el del sitio nuevo (--offset), no el de la plantilla
+        }
+        if (args.includes('--render')) source.agendaRecipe.render = { ...(source.agendaRecipe.render || {}) };
+        target ||= source.platform || source.name;
+        if (!target) die('falta --platform (la solapa donde va a quedar: "Pelota Libre", "Fútbol Libre", "Al Ángulo TV"...)');
+        source.name = option('--name') || `${target} (${new URL(origin).hostname.replace(/^www\./, '')})`;
+        source.platform = args.includes('--direct') ? target : NEW_PLATFORM;
+        if (option('--offset') === 'device') {
+            // El sitio muestra la hora ya convertida a la zona del aparato (lo detecta discover).
+            if (!source.agendaRecipe.render) die('--offset device solo tiene sentido con --render');
+            source.sourceTimeZone = 'device';
+        } else if (option('--offset') !== undefined) source.sourceUtcOffsetMinutes = Number(option('--offset'));
+        if (!Number.isInteger(source.sourceUtcOffsetMinutes) || Math.abs(source.sourceUtcOffsetMinutes) > 840) die('--offset inválido');
         if (agenda) {
             const url = new URL(agenda, origin + '/');
             if (url.origin === origin) { source.agendaPath = url.pathname + url.search; if (source.agendaRecipe?.request) delete source.agendaRecipe.request.path; }
@@ -458,9 +550,90 @@ async function addSource(args) {
         channel.catalog.sourceFiles.push(file);
         await writeJson(join(channel.dir, 'catalog.json'), channel.catalog);
         added++;
-        console.log(`${channel.name}: agregada ${id} (${source.name}) desde ${from}`);
+        console.log(`${channel.name}: agregada ${id} (${source.name}) en la solapa "${source.platform}"`);
     }
-    if (!added) die(`no existe la plantilla ${from}`);
+    if (!added) die(from ? `no existe la plantilla ${from}` : 'no se agregó en ningún canal');
+    if (!args.includes('--direct')) {
+        const nuevas = await loadNuevas();
+        nuevas[id] = { target, addedAt: nowIso(), lastFail: null };
+        await writeJson(nuevasPath, nuevas);
+        console.log(`Queda en "${NEW_PLATFORM}". Pasa sola a "${target}" cuando el chequeo la vea andar 3 días (promote).`);
+    }
+}
+
+// Prueba una receta (archivo JSON) contra una URL, con navegador si tiene "render". No cambia nada.
+async function tryRecipe(args) {
+    const [file, url] = args;
+    if (!file || !url) die('Usar try <receta.json> <url>');
+    const recipe = await readJson(resolve(file));
+    const cheerio = await import('cheerio');
+    let page;
+    try { page = await loadAgenda(recipe, url); } catch (error) { die(`no se pudo leer ${url}: ${error.message}`); }
+    console.log(`${page.rendered ? 'navegador' : 'HTTP ' + page.status} · ${page.finalUrl} · ${page.body.length} caracteres${page.rendered ? ` · ${page.ms} ms` : ''}`);
+    const events = parseWithRecipe(recipe, page.body, page.finalUrl, cheerio);
+    if (!events) die('la receta NO reconoce esta página (revisar recognize/items/format)');
+    console.log(`${events.length} eventos, ${events.filter(e => e.urls.length).length} con señal · hosts: ${hostsOf(events).join(', ')}`);
+    for (const e of events.slice(0, 8)) console.log(`  ${e.time || '--:--'}  ${e.title}  [${e.urls.length} señales] ${e.urls[0] || ''}`);
+    if (args.includes('--save')) await writeFile(args[args.indexOf('--save') + 1], page.body);
+}
+
+// ¿Las señales de una fuente abren un reproductor? Abre hasta N embeds en el navegador y mira si pide video.
+async function probe(args) {
+    const option = optionOf(args);
+    const id = args[0];
+    if (!id) die('Usar probe <id> [--max 3] [--json archivo]');
+    const max = Number(option('--max') || 3);
+    let source;
+    for (const channel of await loadAll()) source = channel.sources.find(s => s.data.id === id)?.data || source;
+    if (!source) die(`no existe la fuente ${id}`);
+    const cheerio = await import('cheerio');
+    const { probePlayer } = await import('./browser.mjs');
+    const report = { id, checkedAt: nowIso(), tried: [], played: 0 };
+    for (const mirror of source.mirrors) {
+        let page;
+        try { page = await loadAgenda(source.agendaRecipe, agendaUrl(source, mirror)); } catch { continue; }
+        const events = parseWithRecipe(source.agendaRecipe, page.body, page.finalUrl, cheerio) || [];
+        const needsResolve = source.agendaRecipe?.servers?.needsResolve;
+        const referer = source.agendaRecipe?.servers?.fields?.referer?.literal || page.finalUrl;
+        const urls = [...new Set(events.flatMap(e => e.urls))];
+        // Una señal por host de video, para no probar 3 veces el mismo servidor.
+        const byHost = new Map();
+        for (const url of urls) { const host = new URL(url).hostname; if (!byHost.has(host)) byHost.set(host, url); }
+        for (const url of [...byHost.values()].slice(0, max)) {
+            const result = await probePlayer(url, referer);
+            report.tried.push({ url, needsResolve: !!needsResolve, ...result });
+            if (result.ok) report.played++;
+            console.log(`${result.ok ? '▶️  reproduce' : '✖  no se vio video'} · ${url}${result.media?.length ? ` · ${result.media[0].slice(0, 100)}` : ''}`);
+        }
+        break;
+    }
+    if (!report.tried.length) console.log('No hay señales para probar (agenda vacía o sin conexión).');
+    console.log(`${report.played}/${report.tried.length} señales reproducen`);
+    if (option('--json')) await writeJson(option('--json'), report);
+}
+
+// Pasa a su solapa definitiva las fuentes de "Nuevas" que anduvieron N días seguidos (lo corre health.yml).
+async function promote(args) {
+    const option = optionOf(args);
+    const health = await readJson(option('--health') || 'health.json');
+    const days = Number(option('--days') || 3);
+    const nuevas = await loadNuevas();
+    const byId = new Map(health.results.map(r => [r.id, r]));
+    const promoted = [], failing = [];
+    for (const [id, entry] of Object.entries(nuevas)) {
+        const result = byId.get(id);
+        if (!result) continue;
+        if (result.status === 'broken') { entry.lastFail = nowIso(); failing.push(id); continue; }
+        const since = Math.max(Date.parse(entry.addedAt), entry.lastFail ? Date.parse(entry.lastFail) : 0);
+        if (Date.now() - since < days * 86400000) continue;
+        await forSource(id, source => { source.platform = entry.target; });
+        delete nuevas[id];
+        promoted.push(`${id} → ${entry.target}`);
+    }
+    await writeJson(nuevasPath, nuevas);
+    await writeJson(join(root, '.promote-result.json'), { promoted, failing });
+    console.log(promoted.length ? `Promovidas: ${promoted.join(', ')}` : 'Nada para promover.');
+    if (failing.length) console.log(`En "${NEW_PLATFORM}" y rotas: ${failing.join(', ')}`);
 }
 
 // ---------- publicar (firma) ----------
@@ -473,7 +646,7 @@ async function nextRevision(taken) {
     const now = new Date(Date.now() - 3 * 3600 * 1000); // fecha de Argentina
     const day = Number(now.toISOString().slice(0, 10).replaceAll('-', '')) * 100;
     const existing = (await readdir(join(root, 'bundles'))).map(Number).filter(Number.isSafeInteger);
-    for (const channel of CHANNELS) existing.push((await liveManifest(channel)).revision);
+    for (const channel of CHANNELS) { const live = await liveManifest(channel); if (live) existing.push(live.revision); }
     return Math.max(day + 1, ...existing.map(n => n + 1), ...taken.map(n => n + 1));
 }
 
@@ -483,12 +656,12 @@ async function publish(args) {
     const published = [];
     for (const channel of await loadAll()) {
         const live = await liveManifest(channel);
-        if (channel.catalog.revision !== live.revision) {
+        if (live && channel.catalog.revision !== live.revision) {
             die(`${channel.name}: catalog/${channel.name} parte de la revisión ${channel.catalog.revision} pero lo publicado es ${live.revision}. ` +
                 'Alguien publicó a mano: correr `node tools/catalog.mjs sync`, rehacer el cambio y volver a subir.');
         }
         const local = stable({ settings: withoutBookkeeping(channel.catalog), sources: channel.sources.map(s => s.data) });
-        const remote = stable({ settings: withoutBookkeeping(live), sources: await liveSources(live) });
+        const remote = live ? stable({ settings: withoutBookkeeping(live), sources: await liveSources(live) }) : null;
         if (JSON.stringify(local) === JSON.stringify(remote)) { console.log(`${channel.name}: sin cambios`); continue; }
 
         if (!existsSync(resolve(key)) || !(await readFile(resolve(key), 'utf8')).includes('PRIVATE KEY')) {
@@ -533,17 +706,23 @@ switch (command) {
         if (['id', 'mirrors'].includes(field)) die(`para ${field} usar el comando correspondiente`);
         let value;
         try { value = JSON.parse(raw); } catch { die('el valor tiene que ser JSON (strings entre comillas dobles)'); }
-        await forSource(id, source => { source[field] = value; });
+        // --only v4: cambios que las apps viejas no entienden (render, sourceTimeZone "device").
+        const only = args.includes('--only') ? args[args.indexOf('--only') + 1] : undefined;
+        await forSource(id, source => { if (value === null) delete source[field]; else source[field] = value; }, only);
         break;
     }
     case 'check': await check(args); break;
     case 'discover': await discover(args); break;
     case 'add': await addSource(args); break;
+    case 'try': await tryRecipe(args); break;
+    case 'probe': await probe(args); break;
+    case 'promote': await promote(args); break;
     case 'publish': await publish(args); break;
     default:
         console.log(readFileSyncHeader());
 }
+if (['check', 'discover', 'try', 'probe'].includes(command)) await (await import('./browser.mjs')).closeBrowser();
 
 function readFileSyncHeader() {
-    return 'Comandos: show, mirrors, set, check, sync, publish (ver encabezado de tools/catalog.mjs).';
+    return 'Comandos: show, mirrors, set, check, discover, try, add, probe, promote, sync, publish (ver encabezado de tools/catalog.mjs).';
 }

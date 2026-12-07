@@ -1,6 +1,8 @@
 # Chequeo barato (sin IA) cada 4 horas. Si una fuente se rompe abre un issue con la etiqueta
 # "fuente-caida", y ese issue dispara la rutina de IA de mantenimiento (trigger de GitHub en claude.ai).
 # Cuando todo vuelve a andar, cierra el issue solo.
+# También pasa a su solapa definitiva las fuentes de "Nuevas" que anduvieron 3 días (promote) y
+# dispara la firma. Las recetas con "render" se chequean con Chrome (viene en ubuntu-latest).
 name: Chequeo de fuentes
 
 on:
@@ -9,8 +11,9 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   issues: write
+  actions: write
 
 jobs:
   check:
@@ -23,6 +26,22 @@ jobs:
       - run: npm ci
       - name: Chequear agendas
         run: node tools/catalog.mjs check --json health.json --md health.md
+
+      - name: Promover fuentes de "Nuevas"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node tools/catalog.mjs promote --health health.json --days 3
+          for v in v1 v2 v3 v4; do node tools/config-tool.mjs validate --catalog catalog/$v/catalog.json; done
+          if [ -n "$(git status --porcelain catalog nuevas.json)" ]; then
+            git config user.name "pelotalibretv-bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add catalog nuevas.json
+            git commit -m "Nuevas: $(node -e 'const r=require("./.promote-result.json");console.log([...r.promoted,...r.failing.map(i=>i+" rota")].join(", ")||"estado")')"
+            git push
+            # Un push hecho con el token de Actions no dispara otros workflows: pedir la firma explícitamente.
+            if [ "$(node -e 'console.log(require("./.promote-result.json").promoted.length)')" != "0" ]; then gh workflow run publish.yml; fi
+          fi
 
       - name: Abrir / actualizar / cerrar issue
         env:

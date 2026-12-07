@@ -5,6 +5,7 @@
   "description": "Catálogo de fuentes de PelotaLibre TV: edición, chequeo de salud y firma automática.",
   "dependencies": {
     "cheerio": "^1.0.0",
+    "playwright-core": "^1.65.2",
     "undici": "^7.30.5"
   }
 }

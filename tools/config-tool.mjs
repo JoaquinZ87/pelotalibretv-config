@@ -54,6 +54,20 @@ function validateRecipe(recipe, resolver = false) {
             Object.values(recipe.servers.fields).forEach(field);
         }
     }
+    // Motor 4: render = leer la agenda con el navegador invisible (igual que RecipeEngine.validate).
+    if (recipe.render !== undefined) {
+        const render = recipe.render;
+        assert(render && typeof render === 'object' && !Array.isArray(render), 'render inválido');
+        assert(!resolver, 'render solo sirve para agendas');
+        assert(recipe.documentDecoder === undefined, 'render no se combina con documentDecoder');
+        assert(!(recipe.request?.follow || []).length, 'render no se combina con follow');
+        for (const key of Object.keys(render)) assert(['ready', 'script', 'timeoutMs', 'settleMs'].includes(key), `Campo de render desconocido: ${key}`);
+        if (recipe.format === 'json') assert(typeof render.script === 'string' && render.script.length >= 1 && render.script.length <= 20000, 'render JSON requiere script');
+        else assert(render.script === undefined, 'render HTML no lleva script');
+        assert(render.ready === undefined || (typeof render.ready === 'string' && render.ready.length <= 2000), 'ready inválido');
+        assert(render.timeoutMs === undefined || (Number.isInteger(render.timeoutMs) && render.timeoutMs >= 1000 && render.timeoutMs <= 25000), 'timeoutMs fuera de rango');
+        assert(render.settleMs === undefined || (Number.isInteger(render.settleMs) && render.settleMs >= 0 && render.settleMs <= 5000), 'settleMs fuera de rango');
+    }
     const follow = recipe.request?.follow || [];
     assert(Array.isArray(follow) && follow.length <= 3, 'Demasiados pasos');
     follow.forEach(step => validateRecipe({ format: step.format, url: step.url, documentDecoder: step.documentDecoder }, true));
@@ -65,9 +79,11 @@ const needsEngine3 = recipe => [recipe.url, ...Object.values(recipe.fields || {}
     ...Object.values(recipe.servers?.fields || {}), ...(recipe.request?.follow || []).map(step => step.url)]
     .some(field => field?.read === 'data');
 
+const needsEngine4 = recipe => recipe.render !== undefined;
+
 async function load() {
     const catalog = JSON.parse(await readFile(catalogPath, 'utf8'));
-    assert(catalog.schemaVersion === 2 && [1, 2, 3].includes(catalog.minEngineVersion), 'Esquema/motor incompatible');
+    assert(catalog.schemaVersion === 2 && [1, 2, 3, 4].includes(catalog.minEngineVersion), 'Esquema/motor incompatible');
     const base = dirname(catalogPath);
     const local = path => {
         const absolute = resolve(base, path);
@@ -84,6 +100,7 @@ async function load() {
         assert(catalog.minEngineVersion >= 2 || !needsEngine2(recipes[id]),
             'La decodificación y el Referer por señal requieren motor 2');
         assert(catalog.minEngineVersion >= 3 || !needsEngine3(recipes[id]), 'La lectura data requiere motor 3');
+        assert(catalog.minEngineVersion >= 4 || !needsEngine4(recipes[id]), 'render requiere motor 4');
     }
     const sources = [];
     const ids = new Set();
@@ -103,8 +120,10 @@ async function load() {
             assert(catalog.minEngineVersion >= 2 || !needsEngine2(recipe),
                 'La receta requiere motor 2');
             assert(catalog.minEngineVersion >= 3 || !needsEngine3(recipe), 'La lectura data requiere motor 3');
+            assert(catalog.minEngineVersion >= 4 || !needsEngine4(recipe), `${source.id}: render requiere motor 4 (solo va en catalog/v4)`);
         }
         assert(source.agendaRecipe, 'Falta receta de agenda');
+        assert(source.sourceTimeZone !== 'device' || catalog.minEngineVersion >= 4, `${source.id}: sourceTimeZone "device" requiere motor 4 (solo va en catalog/v4)`);
         sources.push(source);
     }
     assert(sources.length > 0 && sources.length <= 100, 'Cantidad de fuentes inválida');

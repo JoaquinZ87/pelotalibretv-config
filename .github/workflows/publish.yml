@@ -25,9 +25,9 @@ jobs:
           node-version: 22
       - run: npm ci
 
-      - name: Validar los tres canales
+      - name: Validar los canales
         run: |
-          for v in v1 v2 v3; do node tools/config-tool.mjs validate --catalog catalog/$v/catalog.json; done
+          for v in v1 v2 v3 v4; do node tools/config-tool.mjs validate --catalog catalog/$v/catalog.json; done
 
       - name: Firmar canales que cambiaron
         env:
@@ -44,7 +44,7 @@ jobs:
           if [ "$(cat .publish-result.json)" = "[]" ]; then echo "published=" >> "$GITHUB_OUTPUT"; exit 0; fi
           git config user.name "pelotalibretv-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add bundles catalog manifest.json manifest-v2.json manifest-v3.json
+          git add bundles catalog manifest.json manifest-v2.json manifest-v3.json manifest-v4.json
           summary=$(node -e 'console.log(require("./.publish-result.json").map(p=>p.channel+"="+p.revision).join(" "))')
           git commit -m "Firmar catálogo: $summary"
           git push
