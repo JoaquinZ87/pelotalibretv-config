@@ -1,6 +1,6 @@
 {
-  "versionCode": 13,
-  "versionName": "0.13",
-  "apkUrl": "https://github.com/JoaquinZ87/pelotalibretv-config/releases/download/v13/pelotalibre.apk",
-  "notes": "Modo «Más estable»: más reserva de video y reintento automático si se corta. Selector de señales con scroll para elegirlas todas con el control. La agenda no se recarga mientras mirás. Habilita Canales Argentina."
+  "versionCode": 14,
+  "versionName": "0.14",
+  "apkUrl": "https://github.com/JoaquinZ87/pelotalibretv-config/releases/download/v14/pelotalibre.apk",
+  "notes": "Modo navegador: las fuentes armadas con JavaScript se leen sin actualizar la app. Vuelve Al Ángulo TV. Nueva solapa «Nuevas» con las fuentes que encuentra el mantenimiento automático."
 }
