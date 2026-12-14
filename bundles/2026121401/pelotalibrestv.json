@@ -1,0 +1,67 @@
+{
+  "id": "pelotalibrestv",
+  "name": "Pelota Libre (stv)",
+  "platform": "Pelota Libre",
+  "mirrors": [
+    "https://pelotalibrestv.su"
+  ],
+  "homePath": "/",
+  "agendaPath": "/agenda/agenda.json",
+  "sourceUtcOffsetMinutes": -300,
+  "targetUtcOffsetMinutes": -180,
+  "channelsEnabled": false,
+  "strategy": "eventsJson",
+  "agendaRecipe": {
+    "format": "json",
+    "recognize": "$.dias",
+    "items": "$.dias[*].eventos[*]",
+    "allowEmpty": true,
+    "timeFormat": "HH:mm",
+    "fields": {
+      "title": {
+        "select": "$.titulo"
+      },
+      "time": {
+        "select": "$.hora"
+      },
+      "category": {
+        "select": "$.clase"
+      }
+    },
+    "servers": {
+      "items": "$.canales[*]",
+      "fields": {
+        "name": {
+          "select": "$.nombre"
+        },
+        "quality": {
+          "select": "$.calidad"
+        },
+        "url": {
+          "select": "$.url",
+          "transforms": [
+            {
+              "op": "query",
+              "value": "r"
+            },
+            {
+              "op": "base64"
+            },
+            {
+              "op": "absolute"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "resolverRecipe": {
+    "format": "html",
+    "url": {
+      "select": "iframe#plyr, iframe#streamIframe, iframe#embedIframe, .player iframe, #player iframe, #playerContainer iframe",
+      "read": "attr",
+      "attribute": "src"
+    }
+  },
+  "sourceTimeZone": "America/Lima"
+}
