@@ -3,8 +3,8 @@
   "name": "Fútbol Vivo",
   "platform": "Pelota Libre",
   "mirrors": [
-    "https://futbolenvivo.me",
     "https://futbolenvivo.top",
+    "https://futbolenvivo.me",
     "https://futbolvivo.online"
   ],
   "homePath": "/",
